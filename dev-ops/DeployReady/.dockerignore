@@ -1,0 +1,11 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+app/node_modules
+app/coverage
+npm-debug.log*
+*.md
+*.pem
+*.key
