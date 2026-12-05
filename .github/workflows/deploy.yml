@@ -11,8 +11,8 @@ permissions:
 
 # Allows only one active run and lets us rollback incase of an issue
 concurrency:
-  group: deployready-prod
-  cancel-in-production: false
+  group: deployready-production
+  cancel-in-progress: false
 
 
 jobs:
