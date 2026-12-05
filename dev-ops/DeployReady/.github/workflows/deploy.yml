@@ -1,0 +1,184 @@
+name: DeployReady
+
+# Start the pipeline when code is pushed to main
+on:
+  push:
+    branches: [main]
+
+# Allows checkout to read the repository
+permissions:
+  contents: read
+
+# Allows only one active run and lets us rollback incase of an issue
+concurrency:
+  group: deployready-prod
+  cancel-in-production: false
+
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+
+    steps:
+      # Download the commit that triggered this run.
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      # Use the same Node.js version as the Docker image.
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      
+      # Install the versions in package-lock.json and test before publishing.
+      - name: Run tests
+        working-directory: dev-ops/DeployReady/app
+        run: |
+          npm ci
+          npm test
+      
+      # Build, publish, and pass the image name to the deploy job.
+      - name: Build and push image
+        id: push
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Give each build its own tag so a rerun won't overwrite an image.
+          image="docker.io/${DOCKERHUB_USERNAME}/kora-analytics-api:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          # Read the token from stdin to keep it out of the command arguments.
+          printf '%s\n' "$DOCKERHUB_TOKEN" |
+            docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
+          docker build --tag "$image" dev-ops/DeployReady
+          docker push "$image"
+
+          # GITHUB_OUTPUT makes this value available to the deploy job.
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+  deploy:
+    #  Deploy only after the tests pass and the image has been pushed.
+    needs: publish
+    runs-on: ubuntu-latest
+
+    # Let this job request an OIDC token for temporary AWS credentials
+    permissions:
+      id-token: write
+
+    steps:
+      # Assume the IAM role that can open an SSH tunnel to this VM.
+      - name: Authenticate to AWS
+        uses: aws-actions/configure-aws-credentials@v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Install the plugin that carries SSH traffic through Session Manager.
+      - name: Install Session Manager plugin
+        run: |
+          curl -fsSL \
+            https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb \
+            -o "$RUNNER_TEMP/session-manager-plugin.deb"
+          sudo dpkg -i "$RUNNER_TEMP/session-manager-plugin.deb"
+
+      # Install the release on the VM and restore the old container if it fails.
+      - name: Deploy and verify
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          SSH_USER: ${{ vars.DEPLOY_USER }}
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          # Keep SSH credentials in a private directory and clean up on exit.
+          umask 077
+          ssh_dir="$(mktemp -d)"
+          trap 'rm -f "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+
+           # Open SSH through Session Manager and verify the VM's saved host key.
+          ssh -i "$ssh_dir/key" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+            -o 'ProxyCommand=aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p' \
+            "$SSH_USER@$EC2_INSTANCE_ID" "bash -s -- '$IMAGE'" <<'REMOTE'
+            
+          set -euo pipefail
+
+          image="$1"
+          app=kora-analytics-api
+          previous="${app}-previous"
+
+          # Give the app time to start, then check the VM's published port 80.
+          wait_for_health() {
+            for attempt in {1..15}; do
+              if curl -fsS --max-time 2 http://127.0.0.1/health >/dev/null; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          # Pull first so a registry failure leaves the running release serving.
+          docker pull "$image"
+
+          # Preserve any backup from an interrupted deployment for inspection.
+          if docker container inspect "$previous" >/dev/null 2>&1; then
+            echo "A previous backup exists. Inspect it before deploying again." >&2
+            exit 1
+          fi
+
+          # Free port 80 while keeping the old container available for rollback.
+          if docker container inspect "$app" >/dev/null 2>&1; then
+            docker stop "$app"
+            if ! docker rename "$app" "$previous"; then
+              docker start "$app"
+              exit 1
+            fi
+          fi
+
+          # Serve HTTP on port 80 and keep Docker logs available for diagnosis.
+          if docker run --detach \
+            --name "$app" \
+            --restart unless-stopped \
+            --log-driver local \
+            --env PORT=3000 \
+            --publish 80:3000 \
+            "$image" && wait_for_health; then
+            # Remove the backup only after the new release passes its check.
+            if docker container inspect "$previous" >/dev/null 2>&1; then
+              docker rm "$previous"
+            fi
+            exit 0
+          fi
+
+          # Save recent failure logs to the Actions run before removing the container.
+          if docker container inspect "$app" >/dev/null 2>&1; then
+            docker logs --tail 100 "$app" || true
+            docker rm --force "$app"
+          fi
+
+          # Restore the previous release if one exists. A first deploy has no backup.
+          if docker container inspect "$previous" >/dev/null 2>&1; then
+            docker rename "$previous" "$app"
+            docker start "$app"
+            if wait_for_health; then
+              echo "Previous release restored."
+            else
+              echo "Previous release failed its health check." >&2
+            fi
+          fi
+
+          # Mark the workflow failed even when the rollback succeeds.
+          exit 1
+          REMOTE
